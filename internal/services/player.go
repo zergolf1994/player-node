@@ -51,6 +51,16 @@ type EmbedSeek struct {
 	Backward  bool `json:"backward"`
 }
 
+// EmbedTrack is passed directly to JW Player through PLAYER_CONFIG.tracks.
+// Subtitle files stay outside HLS; player-node resolves and embeds their URLs.
+type EmbedTrack struct {
+	File    string `json:"file"`
+	Kind    string `json:"kind"`
+	Name    string `json:"name"`
+	Label   string `json:"label,omitempty"`
+	Default bool   `json:"default,omitempty"`
+}
+
 // EmbedPlayerConfig ถูกฉีดเป็น window.PLAYER_CONFIG ในหน้า embed
 // (bundle อยู่ที่ asset-cdn.vdohide.com)
 type EmbedPlayerConfig struct {
@@ -71,6 +81,7 @@ type EmbedPlayerConfig struct {
 	PlaybackRate     bool                  `json:"playbackRate"`
 	ContinuePlayBack EmbedContinuePlayback `json:"continuePlayBack"`
 	Gtag             string                `json:"gtag,omitempty"`
+	Tracks           []EmbedTrack          `json:"tracks,omitempty"`
 }
 
 // DefaultSeekStep — ใช้เมื่อ domain ไม่ได้ตั้ง หรือตั้งเป็น 0

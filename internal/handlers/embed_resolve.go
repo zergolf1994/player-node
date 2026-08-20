@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -124,14 +126,15 @@ func requestProtocol(r *http.Request) string {
 // cache เฉพาะไฟล์ที่ ready แล้ว — ไฟล์กำลัง processing ห้าม cache
 // ไม่งั้นวิดีโอเสร็จแล้วแต่หน้า embed ยังค้างสถานะเดิมจนหมด TTL
 type embedLookup struct {
-	File         models.File `json:"file"`
-	PosterURL    string      `json:"posterUrl"` // จาก storage publicUrl ("" = ใช้ thumb fallback)
-	SpriteExists bool        `json:"spriteExists"`
+	File           models.File           `json:"file"`
+	PosterURL      string                `json:"posterUrl"` // จาก storage publicUrl ("" = ใช้ thumb fallback)
+	SpriteExists   bool                  `json:"spriteExists"`
+	SubtitleTracks []services.EmbedTrack `json:"subtitleTracks,omitempty"`
 }
 
 // resolveEmbedData — งาน DB ทั้งหมดของ resolveEmbed (ผ่าน Redis lookup cache)
 func resolveEmbedData(ctx context.Context, slug string) (*embedLookup, *EmbedResolveError) {
-	cacheKey := "embed_resolve:" + slug
+	cacheKey := "embed_resolve_v2:" + slug
 	var lk embedLookup
 	if cache.GetJSON(cacheKey, &lk) {
 		return &lk, nil
@@ -230,7 +233,12 @@ func resolveEmbedData(ctx context.Context, slug string) (*embedLookup, *EmbedRes
 		spriteExists = true
 	}
 
-	lk = embedLookup{File: file, PosterURL: posterURL, SpriteExists: spriteExists}
+	subtitleTracks := []services.EmbedTrack(nil)
+	if file.Metadata != nil && file.Metadata.MediaLayout != nil && *file.Metadata.MediaLayout == "separated" {
+		subtitleTracks = resolveSubtitleTracks(ctx, file)
+	}
+
+	lk = embedLookup{File: file, PosterURL: posterURL, SpriteExists: spriteExists, SubtitleTracks: subtitleTracks}
 	cache.SetJSON(cacheKey, &lk) // ถึงจุดนี้ = ready แล้วเท่านั้น
 	return &lk, nil
 }
@@ -282,6 +290,7 @@ func (h *Handler) resolveEmbed(r *http.Request, slug string) (*EmbedResolveResul
 	}
 
 	reqProto := requestProtocol(r)
+	contentHost := services.GetDomainContent(r.Host)
 	playlistHost := services.GetDomainPlaylist(r.Host)
 	previewHost := services.GetDomainPreview()
 	staticHost := services.GetDomainStatic()
@@ -415,7 +424,8 @@ func (h *Handler) resolveEmbed(r *http.Request, slug string) (*EmbedResolveResul
 			AutoResume: false,
 			Countdown:  20,
 		},
-		Gtag: settings.Gtag,
+		Gtag:   settings.Gtag,
+		Tracks: subtitleTracksForContent(lk.SubtitleTracks, reqProto, contentHost),
 	}
 
 	return &EmbedResolveResult{
@@ -428,4 +438,81 @@ func (h *Handler) resolveEmbed(r *http.Request, slug string) (*EmbedResolveResul
 			SpriteVttURL: spriteVttURL,
 		},
 	}, nil
+}
+
+func resolveSubtitleTracks(ctx context.Context, file models.File) []services.EmbedTrack {
+	cursor, err := models.MediaModel.Col().Find(ctx, bson.M{
+		"fileId":    file.ID,
+		"type":      enums.MediaTypeSubtitle,
+		"deletedAt": bson.M{"$eq": nil},
+	})
+	if err != nil {
+		return nil
+	}
+	defer cursor.Close(ctx)
+
+	resolved := make([]models.Media, 0)
+	for cursor.Next(ctx) {
+		var media models.Media
+		if err := cursor.Decode(&media); err == nil && media.Slug != "" {
+			resolved = append(resolved, media)
+		}
+	}
+	sort.SliceStable(resolved, func(i, j int) bool {
+		return mediaSourceIndex(resolved[i]) < mediaSourceIndex(resolved[j])
+	})
+
+	tracks := make([]services.EmbedTrack, 0, len(resolved))
+	defaultAssigned := false
+	for index, media := range resolved {
+		language, name := "und", ""
+		isDefault := false
+		if media.Metadata != nil {
+			if media.Metadata.Language != nil && strings.TrimSpace(*media.Metadata.Language) != "" {
+				language = strings.TrimSpace(*media.Metadata.Language)
+			}
+			if media.Metadata.Title != nil {
+				name = strings.TrimSpace(*media.Metadata.Title)
+			}
+			if media.Metadata.IsDefault != nil && *media.Metadata.IsDefault && !defaultAssigned {
+				isDefault = true
+			}
+		}
+		if name == "" {
+			name = language
+			if name == "und" {
+				name = fmt.Sprintf("Subtitle %d", index+1)
+			}
+		}
+		if isDefault {
+			defaultAssigned = true
+		}
+		tracks = append(tracks, services.EmbedTrack{
+			File: "/" + url.PathEscape(media.Slug) + "/subtitle.vtt",
+			Kind: "captions", Name: name, Label: name, Default: isDefault,
+		})
+	}
+	return tracks
+}
+
+func subtitleTracksForContent(tracks []services.EmbedTrack, protocol, host string) []services.EmbedTrack {
+	if len(tracks) == 0 {
+		return nil
+	}
+	base := strings.TrimRight(protocol+"://"+host, "/")
+	resolved := make([]services.EmbedTrack, len(tracks))
+	copy(resolved, tracks)
+	for index := range resolved {
+		if strings.HasPrefix(resolved[index].File, "/") {
+			resolved[index].File = base + resolved[index].File
+		}
+	}
+	return resolved
+}
+
+func mediaSourceIndex(media models.Media) int {
+	if media.Metadata != nil && media.Metadata.SourceIndex != nil {
+		return *media.Metadata.SourceIndex
+	}
+	return int(^uint(0) >> 1)
 }
