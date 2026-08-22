@@ -127,14 +127,13 @@ func requestProtocol(r *http.Request) string {
 // ไม่งั้นวิดีโอเสร็จแล้วแต่หน้า embed ยังค้างสถานะเดิมจนหมด TTL
 type embedLookup struct {
 	File           models.File           `json:"file"`
-	PosterURL      string                `json:"posterUrl"` // จาก storage publicUrl ("" = ใช้ thumb fallback)
 	SpriteExists   bool                  `json:"spriteExists"`
 	SubtitleTracks []services.EmbedTrack `json:"subtitleTracks,omitempty"`
 }
 
 // resolveEmbedData — งาน DB ทั้งหมดของ resolveEmbed (ผ่าน Redis lookup cache)
 func resolveEmbedData(ctx context.Context, slug string) (*embedLookup, *EmbedResolveError) {
-	cacheKey := "embed_resolve_v2:" + slug
+	cacheKey := "embed_resolve_v3:" + slug
 	var lk embedLookup
 	if cache.GetJSON(cacheKey, &lk) {
 		return &lk, nil
@@ -149,6 +148,7 @@ func resolveEmbedData(ctx context.Context, slug string) (*embedLookup, *EmbedRes
 	if file.IsTrashed() || file.IsDeleted() {
 		return nil, &EmbedResolveError{Status: http.StatusNotFound, Message: "File not found"}
 	}
+	hydrateLegacyPosterSelection(ctx, &file)
 
 	cursor, err := models.MediaModel.Col().Find(ctx, bson.M{
 		"fileId":     file.ID,
@@ -204,24 +204,6 @@ func resolveEmbedData(ctx context.Context, slug string) (*embedLookup, *EmbedRes
 		}
 	}
 
-	// poster จาก storage (URL เต็ม ไม่ขึ้นกับ request) — ไม่มีค่อย fallback thumb
-	posterURL := ""
-	var posterMedia models.Media
-	err = models.MediaModel.Col().FindOne(ctx, bson.M{
-		"fileId":     file.ID,
-		"type":       enums.MediaTypeImage,
-		"resolution": enums.ResolutionPoster,
-		"deletedAt":  bson.M{"$eq": nil},
-	}).Decode(&posterMedia)
-	if err == nil && posterMedia.StorageID != nil && *posterMedia.StorageID != "" {
-		var storage models.Storage
-		if sErr := models.StorageModel.Col().FindOne(ctx, bson.M{"_id": *posterMedia.StorageID}).Decode(&storage); sErr == nil {
-			if storage.PublicURL != nil && *storage.PublicURL != "" {
-				posterURL = strings.TrimRight(*storage.PublicURL, "/") + "/" + posterMedia.Slug + "/poster.jpg"
-			}
-		}
-	}
-
 	spriteExists := false
 	var spriteMedia models.Media
 	if err := models.MediaModel.Col().FindOne(ctx, bson.M{
@@ -238,7 +220,7 @@ func resolveEmbedData(ctx context.Context, slug string) (*embedLookup, *EmbedRes
 		subtitleTracks = resolveSubtitleTracks(ctx, file)
 	}
 
-	lk = embedLookup{File: file, PosterURL: posterURL, SpriteExists: spriteExists, SubtitleTracks: subtitleTracks}
+	lk = embedLookup{File: file, SpriteExists: spriteExists, SubtitleTracks: subtitleTracks}
 	cache.SetJSON(cacheKey, &lk) // ถึงจุดนี้ = ready แล้วเท่านั้น
 	return &lk, nil
 }
@@ -297,23 +279,11 @@ func (h *Handler) resolveEmbed(r *http.Request, slug string) (*EmbedResolveResul
 
 	playlistM3U8 := reqProto + "://" + playlistHost + "/" + slug + "/playlist.m3u8"
 
-	posterURL := lk.PosterURL
-	var image any = true
-	if posterURL == "" {
-		thumbTime := 1
-		if file.Metadata != nil && file.Metadata.Duration != nil {
-			if midpoint := int(*file.Metadata.Duration / 2); midpoint > 1 {
-				thumbTime = midpoint
-			}
-		}
-		if staticHost != "" {
-			posterURL = reqProto + "://" + staticHost + "/thumb/" + slug + "/" + fmt.Sprintf("%d", thumbTime) + ".jpg"
-		} else if previewHost != "" {
-			posterURL = reqProto + "://" + previewHost + "/thumb/" + slug + "/" + fmt.Sprintf("%d", thumbTime) + ".jpg"
-		} else {
-			posterURL = "/thumb/" + slug + "/" + fmt.Sprintf("%d", thumbTime) + ".jpg"
-		}
+	posterHost := staticHost
+	if posterHost == "" {
+		posterHost = contentHost
 	}
+	image, posterURL := resolvePosterConfig(file, reqProto, posterHost, previewHost)
 
 	spriteVttURL := ""
 	if lk.SpriteExists {
@@ -425,7 +395,7 @@ func (h *Handler) resolveEmbed(r *http.Request, slug string) (*EmbedResolveResul
 			Countdown:  20,
 		},
 		Gtag:   settings.Gtag,
-		Tracks: subtitleTracksForContent(lk.SubtitleTracks, reqProto, contentHost),
+		Tracks: subtitleTracksForHost(lk.SubtitleTracks, reqProto, subtitleDomain(staticHost, contentHost)),
 	}
 
 	return &EmbedResolveResult{
@@ -495,7 +465,102 @@ func resolveSubtitleTracks(ctx context.Context, file models.File) []services.Emb
 	return tracks
 }
 
-func subtitleTracksForContent(tracks []services.EmbedTrack, protocol, host string) []services.EmbedTrack {
+func resolvePosterConfig(file models.File, protocol, staticHost, previewHost string) (any, string) {
+	baseHost := strings.TrimSpace(staticHost)
+	if baseHost == "" {
+		baseHost = strings.TrimSpace(previewHost)
+	}
+
+	if file.Metadata != nil && file.Metadata.PosterMode != nil && *file.Metadata.PosterMode == "custom" &&
+		file.Metadata.PosterMediaSlug != nil && strings.TrimSpace(*file.Metadata.PosterMediaSlug) != "" && baseHost != "" {
+		extension := normalizePosterExtension(file.Metadata.PosterMediaExt)
+		posterURL := strings.TrimRight(protocol+"://"+baseHost, "/") + "/" +
+			url.PathEscape(strings.TrimSpace(*file.Metadata.PosterMediaSlug)) + extension
+		return posterURL, posterURL
+	}
+
+	fileName := "poster.jpg"
+	var image any = true
+	if file.Metadata != nil && file.Metadata.PosterMode != nil && *file.Metadata.PosterMode == "default" &&
+		file.Metadata.PosterSecond != nil && *file.Metadata.PosterSecond > 0 {
+		image = *file.Metadata.PosterSecond
+		fileName = fmt.Sprintf("%d.jpg", *file.Metadata.PosterSecond)
+	}
+
+	path := "/thumb/" + url.PathEscape(file.Slug) + "/" + fileName
+	if baseHost == "" {
+		return image, path
+	}
+	return image, strings.TrimRight(protocol+"://"+baseHost, "/") + path
+}
+
+func hydrateLegacyPosterSelection(ctx context.Context, file *models.File) {
+	if file == nil || file.Metadata == nil || file.Metadata.PosterMode == nil || *file.Metadata.PosterMode != "custom" ||
+		file.Metadata.PosterMediaID == nil || strings.TrimSpace(*file.Metadata.PosterMediaID) == "" ||
+		(file.Metadata.PosterMediaSlug != nil && strings.TrimSpace(*file.Metadata.PosterMediaSlug) != "") {
+		return
+	}
+
+	var media models.Media
+	if err := models.MediaModel.Col().FindOne(ctx, bson.M{
+		"_id":       strings.TrimSpace(*file.Metadata.PosterMediaID),
+		"type":      enums.MediaTypeImage,
+		"deletedAt": bson.M{"$eq": nil},
+	}).Decode(&media); err != nil || strings.TrimSpace(media.Slug) == "" {
+		return
+	}
+
+	extension := mediaPosterExtension(media)
+	file.Metadata.PosterMediaSlug = &media.Slug
+	file.Metadata.PosterMediaExt = &extension
+}
+
+func mediaPosterExtension(media models.Media) string {
+	if media.FileName != nil {
+		name := strings.ToLower(strings.TrimSpace(*media.FileName))
+		if dot := strings.LastIndex(name, "."); dot >= 0 {
+			extension := name[dot:]
+			switch extension {
+			case ".jpg", ".jpeg", ".png", ".webp":
+				return extension
+			}
+		}
+	}
+	if media.MimeType != nil {
+		switch strings.ToLower(strings.TrimSpace(*media.MimeType)) {
+		case "image/png":
+			return ".png"
+		case "image/jpeg", "image/jpg":
+			return ".jpg"
+		}
+	}
+	return ".webp"
+}
+
+func normalizePosterExtension(extension *string) string {
+	if extension == nil {
+		return ".webp"
+	}
+	value := strings.ToLower(strings.TrimSpace(*extension))
+	if !strings.HasPrefix(value, ".") {
+		value = "." + value
+	}
+	switch value {
+	case ".jpg", ".jpeg", ".png", ".webp":
+		return value
+	default:
+		return ".webp"
+	}
+}
+
+func subtitleDomain(staticHost, contentHost string) string {
+	if staticHost = strings.TrimSpace(staticHost); staticHost != "" {
+		return staticHost
+	}
+	return strings.TrimSpace(contentHost)
+}
+
+func subtitleTracksForHost(tracks []services.EmbedTrack, protocol, host string) []services.EmbedTrack {
 	if len(tracks) == 0 {
 		return nil
 	}

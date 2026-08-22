@@ -48,7 +48,7 @@ DOMAIN_STATIC=
 LOG_PATH=logs/player-node.log
 
 # Optional — Redis lookup cache (ไม่ตั้ง = ไม่ใช้, Redis ล่ม = ยิง DB ตามปกติ)
-# เก็บผล resolve ของหน้า embed: embed_resolve:{slug} (เฉพาะไฟล์ ready, TTL 300s)
+# เก็บผล resolve ของหน้า embed: embed_resolve_v3:{slug} (เฉพาะไฟล์ ready, TTL 300s)
 REDIS_URL=redis://localhost:6379/0
 ```
 

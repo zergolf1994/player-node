@@ -66,7 +66,7 @@ func (h *Handler) Embed(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("CDN-Cache-Control", "max-age=14400")
+	w.Header().Set("CDN-Cache-Control", "max-age=300")
 	if err := templates.ExecuteTemplate(w, "embed.html", data); err != nil {
 		log.Printf("⚠️ Template error: %v", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
